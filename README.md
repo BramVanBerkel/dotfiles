@@ -25,6 +25,7 @@ command fails, the script stops and prints which step, line and command failed.
 
 ### System
 - [ ] Hostname set to `fedora`
+- [ ] sudo shows `*` while typing the password (`Defaults pwfeedback` in `/etc/sudoers.d/pwfeedback`)
 - [ ] DNF `max_parallel_downloads=10` configured
 - [ ] System packages updated (`dnf upgrade`)
 - [ ] Firmware updated (`fwupdmgr`)

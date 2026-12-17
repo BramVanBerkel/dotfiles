@@ -47,6 +47,7 @@ echo ""
 echo "That's everything that needs you - the rest runs unattended."
 
 setup_hostname
+setup_sudo_pwfeedback
 setup_dnf_conf
 setup_repos
 

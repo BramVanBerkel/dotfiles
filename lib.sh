@@ -110,6 +110,31 @@ setup_hostname() {
     fi
 }
 
+# --- sudo password feedback ---
+
+# Shows a * for each character typed at sudo's password prompt, like Ubuntu.
+# The file goes through visudo first: a sudoers file with a syntax error
+# makes sudo refuse to run at all, which would lock you out of fixing it.
+setup_sudo_pwfeedback() {
+    echo ""
+    echo "Enabling sudo password feedback..."
+
+    local dest=/etc/sudoers.d/pwfeedback
+    # /etc/sudoers.d isn't readable without root, so check through sudo.
+    if sudo grep -qx 'Defaults pwfeedback' "$dest" 2>/dev/null; then
+        echo "  sudo password feedback already enabled"
+        return 0
+    fi
+
+    local tmp
+    tmp="$(mktemp)"
+    echo 'Defaults pwfeedback' > "$tmp"
+    sudo visudo -cqf "$tmp"
+    sudo install -m 0440 -o root -g root "$tmp" "$dest"
+    rm -f "$tmp"
+    echo "  sudo now shows * while you type your password"
+}
+
 # --- DNF configuration ---
 
 setup_dnf_conf() {
