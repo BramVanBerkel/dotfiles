@@ -129,8 +129,13 @@ setup_sudo_pwfeedback() {
     local tmp
     tmp="$(mktemp)"
     echo 'Defaults pwfeedback' > "$tmp"
-    sudo visudo -cqf "$tmp"
-    sudo install -m 0440 -o root -g root "$tmp" "$dest"
+    # Checked explicitly rather than left to set -e, so the step also stops
+    # when it is run on its own, outside install.sh.
+    if ! sudo visudo -cqf "$tmp" || ! sudo install -m 0440 -o root -g root "$tmp" "$dest"; then
+        rm -f "$tmp"
+        echo "  Could not install $dest"
+        return 1
+    fi
     rm -f "$tmp"
     echo "  sudo now shows * while you type your password"
 }
