@@ -109,6 +109,7 @@ at <https://git.salix.host/salix/searchlightng> rather than through `gext`.
 - [ ] Dark mode enabled
 - [ ] Window switcher shortcut set to Ctrl+Tab
 - [ ] macOS screenshot shortcuts (⌘ = Ctrl): ⌘+Shift+3 full screen, ⌘+Shift+4 screenshot tool, ⌘+Shift+5 screen recording; GNOME defaults kept
+- [ ] Ptyxis (default terminal) opens a new tab with ⌘T
 - [ ] Taskbar pinned apps set
 - [ ] Locale/formats set to Dutch (`nl_NL.UTF-8`)
 - [ ] Wallpaper set

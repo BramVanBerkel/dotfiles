@@ -131,6 +131,9 @@ gsettings set org.gnome.shell.keybindings screenshot "['<Shift>Print', '<Primary
 gsettings set org.gnome.shell.keybindings show-screenshot-ui "['Print', '<Primary><Shift>4']"
 gsettings set org.gnome.shell.keybindings show-screen-recording-ui "['<Ctrl><Shift><Alt>R', '<Primary><Shift>5']"
 
+echo "  Setting the Ptyxis new tab shortcut to Ctrl+T (⌘T)..."
+gsettings set org.gnome.Ptyxis.Shortcuts new-tab '<Control>t'
+
 echo "  Disabling Super key opening the overview..."
 gsettings set org.gnome.mutter overlay-key ''
 
