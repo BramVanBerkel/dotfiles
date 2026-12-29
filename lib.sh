@@ -397,7 +397,10 @@ install_zen() {
         zen_file="$HOME/Applications/zen-x86_64.AppImage"
         curl -fSL -o "$zen_file" "$zen_url"
         chmod +x "$zen_file"
-        flatpak run it.mijorus.gearlever --integrate "$zen_file"
+        # --yes skips Gear Lever's confirmation, which would stall the unattended
+        # part of the run. With no stdin it can never wait for input either.
+        echo "  Integrating Zen with Gear Lever (no output until it's done)..."
+        flatpak run it.mijorus.gearlever --integrate "$zen_file" --yes </dev/null
     else
         echo "  Zen Browser already installed"
     fi
