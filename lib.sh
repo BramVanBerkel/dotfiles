@@ -545,19 +545,43 @@ install_gnome_extensions() {
 
 # Not on extensions.gnome.org, so gext cannot reach it and it stays out of the
 # GNOME_EXTENSIONS list: it is published only from the maintainer's own Forgejo.
-# Upstream's installer packs the branch tarball with `gnome-extensions pack` and
-# installs that, so the --extra-source list it needs stays in their hands rather
-# than being copied here to rot.
+# Upstream's own installer downloads a branch tarball, which their server answers
+# with a 404 (seen 2026-12-29), so this clones the repo and then packs and
+# installs it the same way. The --extra-source list comes from their install.sh:
+# if the extension fails on a missing file after an update, compare it with that.
 SEARCHLIGHTNG_UUID="search-light-ng@salix.host"
 
 install_searchlightng() {
     echo ""
     echo "Installing SearchLightNG..."
 
-    if grep -q "$SEARCHLIGHTNG_UUID" <<<"$(gnome-extensions list)"; then
+    # Nothing updates this extension on its own, and GNOME refuses to load one
+    # whose metadata doesn't list the running Shell version. So a Fedora upgrade
+    # to a new GNOME breaks the installed copy until it's installed again.
+    local metadata="$HOME/.local/share/gnome-shell/extensions/$SEARCHLIGHTNG_UUID/metadata.json"
+    local shell_major
+    shell_major=$(gnome-shell --version | grep -oE '[0-9]+' | head -1)
+
+    if [ -f "$metadata" ] && grep -q "\"$shell_major\"" "$metadata"; then
         echo "  SearchLightNG already installed"
     else
-        curl -fsSL https://git.salix.host/salix/searchlightng/raw/branch/main/install.sh | bash
+        local build_dir
+        build_dir=$(mktemp -d)
+        git clone --quiet --depth 1 https://git.salix.host/salix/searchlightng.git "$build_dir/src"
+        gnome-extensions pack --force \
+            --extra-source=timer.js \
+            --extra-source=style.js \
+            --extra-source=keybinding.js \
+            --extra-source=monitors.js \
+            --extra-source=shortcuts.js \
+            --extra-source=preferences \
+            --extra-source=effects \
+            --extra-source=ui \
+            --out-dir="$build_dir" \
+            "$build_dir/src"
+        gnome-extensions install --force "$build_dir/$SEARCHLIGHTNG_UUID.shell-extension.zip"
+        rm -rf "$build_dir"
+        echo "  Installed - log out and back in to load it"
     fi
 
     echo "  Restoring SearchLightNG config..."
