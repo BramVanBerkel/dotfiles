@@ -14,13 +14,9 @@ start_log
 
 echo "Installing dotfiles from $DOTFILES_DIR (GNOME)"
 
-# --- Questions ---
-# Everything that needs you happens before the long unattended part below.
-prompt_nvidia
-
 # --- GNOME extensions ---
 # gext installs through GNOME Shell, which pops up a confirmation for each new
-# extension, so this runs straight after the questions while you're still here.
+# extension, so this runs before the long unattended part, while you're still here.
 GNOME_EXTENSIONS=(
     "dash-to-panel@jderose9.github.com"
     "appindicatorsupport@rgcjonas.gmail.com"
@@ -72,14 +68,7 @@ DNF_PACKAGES=(
     zsh
 )
 
-if [[ "$INSTALL_NVIDIA" == true ]]; then
-    DNF_PACKAGES+=("${NVIDIA_PACKAGES[@]}")
-fi
-
 install_dnf_packages "${DNF_PACKAGES[@]}"
-setup_gpu_power_limit
-setup_nvidia_module_signing
-setup_nvidia_initramfs
 
 # --- Flatpaks ---
 setup_flatpak_remote
@@ -158,4 +147,5 @@ gsettings set org.gnome.desktop.background picture-uri-dark "file://$HOME/.confi
 
 # --- Cleanup ---
 cleanup
+print_nvidia_next_step
 prompt_reboot

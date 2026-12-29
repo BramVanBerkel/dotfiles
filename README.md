@@ -12,13 +12,27 @@ This clones the repo to `~/Documents/dotfiles` (set `DOTFILES_DIR` to pick anoth
 place) and runs `install.sh` from there. The clone has to stay: configs are symlinked
 into it. If the clone already exists, it is updated instead.
 
-It sources `lib.sh`, which holds the implementation of each step.
+### NVIDIA
 
-Everything that needs you comes first: the NVIDIA question, then the GNOME extension
-install popups. After "the rest runs unattended" it only asks again at the very end,
+If the PC has an NVIDIA GPU, reboot after `install.sh` and then run
+`./install-nvidia.sh` from the clone. It is a separate step because the driver is built
+for one specific kernel: after the reboot, that's the updated one.
+
+- It needs a GTX 16 / RTX 20 or newer. Older cards need a legacy driver, so it stops.
+- With Secure Boot on, it asks for a one-time password. The next reboot shows a blue
+  screen: choose **Enroll MOK** and type that password (QWERTY layout).
+- If it fails partway, it un-blacklists nouveau so the next boot still has a desktop.
+  It's safe to re-run.
+
+### How it works
+
+Both scripts source `lib.sh`, which holds the implementation of each step.
+
+Everything in `install.sh` that needs you comes first: the GNOME extension install
+popups. After "the rest runs unattended" it only asks again at the very end,
 about rebooting.
 
-All output is also saved to `~/.local/state/dotfiles/install-<date>-<time>.log`. If a
+All output is also saved to `~/.local/state/dotfiles/<script>-<date>-<time>.log`. If a
 command fails, the script stops and prints which step, line and command failed.
 
 ## Checklist
@@ -44,10 +58,14 @@ command fails, the script stops and prints which step, line and command failed.
 - [ ] `wl-clipboard` installed
 - [ ] `zsh` installed
 
-### NVIDIA (optional)
+### NVIDIA (optional, `install-nvidia.sh`)
+- [ ] Running the kernel that boots next, with matching `kernel-devel`
+- [ ] Module signing key created, and enrolled if Secure Boot is on (`mokutil --test-key /etc/pki/akmods/certs/public_key.der`)
 - [ ] `akmod-nvidia` installed
 - [ ] `xorg-x11-drv-nvidia` installed
 - [ ] `xorg-x11-drv-nvidia-cuda` installed
+- [ ] Module built and signed (`modinfo -F signer nvidia`)
+- [ ] nouveau blacklisted and left out of the initramfs
 - [ ] GPU power limit service installed and enabled (`systemctl status gpu-power-limit.service`)
 
 ### Flatpaks

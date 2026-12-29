@@ -1,6 +1,6 @@
 #!/bin/bash
 # Implementation of each step of the Fedora setup.
-# Sourced by install.sh; defines functions only.
+# Sourced by install.sh and install-nvidia.sh; defines functions only.
 
 DOTFILES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -44,7 +44,10 @@ stop_sudo_keepalive() {
 
 # --- Log and failure summary ---
 
-LOG_FILE="$HOME/.local/state/dotfiles/install-$(date +%Y%m%d-%H%M%S).log"
+# install.sh or install-nvidia.sh, whichever is running.
+SCRIPT_NAME="$(basename "$0")"
+
+LOG_FILE="$HOME/.local/state/dotfiles/${SCRIPT_NAME%.sh}-$(date +%Y%m%d-%H%M%S).log"
 
 # Copies all output into LOG_FILE, and prints a summary of where the run
 # stopped if a command fails. Output goes through a pipe, so dnf and flatpak
@@ -55,7 +58,7 @@ start_log() {
     LOG_PID=$!
     echo "Logging to $LOG_FILE"
 
-    # Needs `set -E` in install.sh, or failures inside functions skip the trap.
+    # Needs `set -E` in the calling script, or failures inside functions skip the trap.
     trap 'report_failure "$?" "$BASH_COMMAND" "${BASH_SOURCE[0]}" "$LINENO" "${FUNCNAME[0]:-}"' ERR
 }
 
@@ -76,7 +79,7 @@ report_failure() {
     echo "  Exit code: $status"
     echo "  Log:       $LOG_FILE"
     echo ""
-    echo "Fix the cause and run ./install.sh again - it's safe to re-run."
+    echo "Fix the cause and run ./$SCRIPT_NAME again - it's safe to re-run."
 }
 
 # Closes the pipe to tee and gives it a moment to write its last lines, so
@@ -251,38 +254,208 @@ install_dnf_packages() {
 
 # --- NVIDIA ---
 
-# shellcheck disable=SC2034  # consumed by install.sh
+# Used by install-nvidia.sh, which runs after install.sh and a reboot. The
+# driver is a kernel module built for one specific kernel, so it has to be
+# installed while the kernel that boots next is already the running one.
+
 NVIDIA_PACKAGES=(
     akmod-nvidia
     xorg-x11-drv-nvidia
     xorg-x11-drv-nvidia-cuda
 )
 
-INSTALL_NVIDIA=false
+# The same arguments the driver package adds when it is first installed.
+NOUVEAU_BLACKLIST="rd.driver.blacklist=nouveau,nova_core modprobe.blacklist=nouveau,nova_core"
+
+AKMODS_PRIVATE_KEY=/etc/pki/akmods/private/private_key.priv
+AKMODS_PUBLIC_KEY=/etc/pki/akmods/certs/public_key.der
+
 GPU_POWER_LIMIT=200
+MOK_ENROLL_PENDING=false
 
-# Asks whether to install NVIDIA drivers. Sets INSTALL_NVIDIA and
-# GPU_POWER_LIMIT; the caller appends NVIDIA_PACKAGES to its own package list.
-prompt_nvidia() {
-    local nvidia_choice gpu_choice
+# Set around the part where a failure would leave nouveau blacklisted without
+# a working NVIDIA driver to replace it. See on_nvidia_exit.
+NVIDIA_INSTALL_STARTED=false
+NVIDIA_INSTALL_FINISHED=false
 
-    read -rp "Install NVIDIA drivers? [y/N] " nvidia_choice
-    if [[ "$nvidia_choice" =~ ^[Yy]$ ]]; then
-        INSTALL_NVIDIA=true
-        read -rp "GPU power limit in watts? [200] " gpu_choice
-        GPU_POWER_LIMIT=${gpu_choice:-200}
+nvidia_stop() {
+    printf '\n\033[1;31mNVIDIA install stopped\033[0m\n'
+    printf '  %s\n' "$@"
+    exit 1
+}
+
+# Prints the PCI device ID of each NVIDIA GPU, e.g. 2786.
+nvidia_gpu_ids() {
+    lspci -n -d 10de: | awk '$2 ~ /^03/ { split($3, id, ":"); print id[2] }'
+}
+
+# The current driver only supports GTX 16 / RTX 20 and newer, whose device IDs
+# start at 1e02. Everything older (GTX 10 series and down) is below that and
+# needs a legacy driver; with this one it would have no display driver.
+check_nvidia_gpu() {
+    echo ""
+    echo "Checking the GPU..."
+
+    local ids id
+    ids="$(nvidia_gpu_ids)"
+    [ -n "$ids" ] || nvidia_stop "No NVIDIA GPU found."
+
+    for id in $ids; do
+        if (( 16#$id >= 16#1e00 )); then
+            echo "  Found a supported NVIDIA GPU (10de:$id)"
+            return 0
+        fi
+    done
+
+    nvidia_stop \
+        "This GPU (10de:${ids//$'\n'/, 10de:}) is too old for the current NVIDIA driver." \
+        "It needs one of the legacy drivers: https://rpmfusion.org/Howto/NVIDIA"
+}
+
+check_nvidia_kernel() {
+    echo ""
+    echo "Checking the kernel..."
+
+    local running next
+    running="$(uname -r)"
+    next="$(sudo grubby --default-kernel)"
+    next="${next##*/vmlinuz-}"
+
+    if [ "$running" != "$next" ]; then
+        nvidia_stop \
+            "You're running kernel $running, but the next boot uses $next." \
+            "Reboot first, then run ./install-nvidia.sh again."
     fi
+    echo "  Running $running, which is also the next one to boot"
+}
+
+check_rpmfusion() {
+    rpm -q rpmfusion-nonfree-release &>/dev/null \
+        || nvidia_stop "RPM Fusion isn't enabled. Run ./install.sh first."
+}
+
+prompt_gpu_power_limit() {
+    local gpu_choice
+    echo ""
+    read -rp "GPU power limit in watts? [200] " gpu_choice
+    GPU_POWER_LIMIT=${gpu_choice:-200}
+    [[ "$GPU_POWER_LIMIT" =~ ^[0-9]+$ ]] \
+        || nvidia_stop "'$GPU_POWER_LIMIT' isn't a whole number of watts."
+}
+
+# Installed before the driver, and for exactly the running kernel. Otherwise
+# dnf resolves akmods' dependency to the newest headers in the repo, and pulls
+# in a newer kernel along with them.
+install_nvidia_build_tools() {
+    local kver
+    kver="$(uname -r)"
+
+    echo ""
+    echo "Installing kernel headers and build tools..."
+    if ! rpm -q "kernel-devel-matched-$kver" &>/dev/null \
+        && ! sudo dnf install -y "kernel-devel-matched-$kver"; then
+        nvidia_stop \
+            "Couldn't install the headers for kernel $kver." \
+            "Fedora drops them once a newer kernel is out. If that's the cause, run" \
+            "'sudo dnf upgrade --refresh', reboot, and run ./install-nvidia.sh again."
+    fi
+    install_dnf_packages akmods mokutil
+}
+
+secure_boot_enabled() {
+    grep -q "SecureBoot enabled" <<<"$(mokutil --sb-state 2>/dev/null)"
+}
+
+# Creates the key that signs the module, and has Secure Boot trust it.
+#
+# This has to happen before the driver is installed: installing it starts a
+# build straight away, and a build without a key silently skips signing.
+# Secure Boot then refuses to load the module.
+setup_nvidia_signing_key() {
+    echo ""
+    echo "Setting up the module signing key..."
+
+    if sudo test -s "$AKMODS_PRIVATE_KEY" && sudo test -s "$AKMODS_PUBLIC_KEY"; then
+        echo "  Signing key already exists"
+    else
+        sudo kmodgenca -a
+    fi
+
+    if ! secure_boot_enabled; then
+        echo "  Secure Boot is off, so the key doesn't need enrolling"
+        return 0
+    fi
+
+    # Goes by the text: the exit code is 0 for more than one of these states.
+    local state
+    state="$(sudo mokutil --test-key "$AKMODS_PUBLIC_KEY" 2>&1)" || true
+    case "$state" in
+        *"is already enrolled"*)
+            echo "  Key already enrolled for Secure Boot"
+            ;;
+        *"already in the enrollment request"*)
+            echo "  Key is already waiting to be enrolled at the next reboot"
+            MOK_ENROLL_PENDING=true
+            ;;
+        *"is not enrolled"*)
+            echo "  Secure Boot is on, so it has to trust this key."
+            echo "  Pick a one-time password. You type it once more after the reboot, on a"
+            echo "  QWERTY keyboard layout, so keep it simple."
+            # Straight to the terminal: through the log pipe the password
+            # prompts would only show up after mokutil is done.
+            # shellcheck disable=SC2024  # the terminal is ours, no root needed to open it
+            sudo mokutil --import "$AKMODS_PUBLIC_KEY" </dev/tty >/dev/tty 2>&1
+            MOK_ENROLL_PENDING=true
+            ;;
+        *)
+            nvidia_stop "Couldn't tell whether the signing key is enrolled:" "$state"
+            ;;
+    esac
+}
+
+install_nvidia_driver() {
+    NVIDIA_INSTALL_STARTED=true
+    install_dnf_packages "${NVIDIA_PACKAGES[@]}"
+}
+
+nvidia_module_exists() {
+    modinfo -k "$1" -n nvidia &>/dev/null
+}
+
+nvidia_module_signed() {
+    [ -n "$(modinfo -k "$1" -F signer nvidia 2>/dev/null)" ]
+}
+
+# Installing the driver starts a build in the background. akmods takes a lock,
+# so running it here waits for that build, or does it if it hadn't started.
+# It exits with 0 even when a build fails, hence the checks on the module.
+build_nvidia_module() {
+    local kver
+    kver="$(uname -r)"
+
+    echo ""
+    echo "Building the NVIDIA module for $kver (takes a few minutes)..."
+    sudo akmods --force --akmod nvidia --kernels "$kver"
+
+    if nvidia_module_exists "$kver" && ! nvidia_module_signed "$kver"; then
+        echo "  The module isn't signed (built before there was a key), rebuilding..."
+        sudo akmods --rebuild --akmod nvidia --kernels "$kver"
+    fi
+
+    nvidia_module_exists "$kver" \
+        || nvidia_stop "The module wasn't built. See the logs in /var/cache/akmods/nvidia/."
+    nvidia_module_signed "$kver" \
+        || nvidia_stop "The module was built but isn't signed. See the logs in /var/cache/akmods/nvidia/."
+    echo "  Module $(modinfo -k "$kver" -F version nvidia) is built and signed"
 }
 
 setup_gpu_power_limit() {
-    [[ "$INSTALL_NVIDIA" == true ]] || return 0
-
     # On the first boot after a kernel update akmods is still building the
     # nvidia kmod when multi-user.target starts, so order after it and load
     # the module explicitly instead of assuming udev already did.
     echo ""
     echo "Setting up GPU power limit service (${GPU_POWER_LIMIT}W)..."
-    cat <<EOF | sudo tee /etc/systemd/system/gpu-power-limit.service > /dev/null
+    cat <<UNIT | sudo tee /etc/systemd/system/gpu-power-limit.service > /dev/null
 [Unit]
 Description=GPU power limiter
 After=akmods.service nvidia-persistenced.service
@@ -295,61 +468,76 @@ ExecStart=/usr/bin/nvidia-smi -pl ${GPU_POWER_LIMIT}
 
 [Install]
 WantedBy=multi-user.target
-EOF
+UNIT
     sudo systemctl daemon-reload
     sudo systemctl enable gpu-power-limit.service
     echo "  gpu-power-limit.service installed and enabled"
 }
 
-# akmods' brp-kmodsign step has been observed to silently no-op on some Fedora
-# releases, leaving the built nvidia kmod unsigned. Under Secure Boot that
-# module then gets rejected at load time, so re-sign it here with the same MOK
-# key akmods already generated (and that the user has separately enrolled).
-setup_nvidia_module_signing() {
-    [[ "$INSTALL_NVIDIA" == true ]] || return 0
+# Makes the next boot use nvidia instead of nouveau. If nouveau loads first it
+# holds the GPU, and nvidia fails with "No such device".
+#
+# If nvidia turns out not to load at boot, the driver package's own
+# nvidia-fallback.service (started by its udev rule) loads nouveau after all.
+switch_to_nvidia() {
+    local kver next
+    kver="$(uname -r)"
 
     echo ""
-    echo "Verifying NVIDIA kernel module signature..."
-    sudo bash -c '
-        set -e
-        kver="$(uname -r)"
-        moddir="/lib/modules/$kver/extra/nvidia"
-        priv="/etc/pki/akmods/private/private_key.priv"
-        pub="/etc/pki/akmods/certs/public_key.der"
-        signfile="/usr/src/kernels/$kver/scripts/sign-file"
+    echo "Switching the next boot from nouveau to nvidia..."
 
-        [[ -d "$moddir" && -x "$signfile" && -f "$priv" && -f "$pub" ]] || exit 0
+    # In case one of the installs above brought in a newer kernel after all.
+    next="$(sudo grubby --default-kernel)"
+    next="${next##*/vmlinuz-}"
+    [ "$next" = "$kver" ] || nvidia_stop \
+        "A newer kernel ($next) was installed along the way." \
+        "Reboot, then run ./install-nvidia.sh again."
 
-        resigned=false
-        for m in nvidia nvidia-drm nvidia-modeset nvidia-uvm nvidia-peermem; do
-            f="$moddir/$m.ko.xz"
-            [[ -f "$f" ]] || continue
-            tmp="$(mktemp -d)"
-            unxz -k -c "$f" > "$tmp/$m.ko"
-            if [[ "$(tail -c 28 "$tmp/$m.ko")" != "~Module signature appended~" ]]; then
-                echo "  Signing $m.ko (akmods built it unsigned)..."
-                "$signfile" sha256 "$priv" "$pub" "$tmp/$m.ko"
-                xz --compress --check=crc32 --lzma2=dict=1MiB -c "$tmp/$m.ko" > "$f"
-                resigned=true
-            fi
-            rm -rf "$tmp"
-        done
-        [[ "$resigned" == true ]] && depmod -a
-        exit 0
-    '
+    # The package only adds these on its first install, so they are missing
+    # when an earlier run failed and removed them. Removed first, so they
+    # never end up on the command line twice.
+    sudo grubby --update-kernel=ALL --remove-args="nomodeset $NOUVEAU_BLACKLIST"
+    sudo grubby --update-kernel=ALL --args="$NOUVEAU_BLACKLIST"
+
+    # nouveau is running right now, so dracut would include it by default.
+    echo "  Rebuilding the initramfs without nouveau..."
+    sudo dracut -f --omit-drivers "nouveau nova_core" --kver "$kver"
+
+    NVIDIA_INSTALL_FINISHED=true
 }
 
-# The nvidia packages add rd.driver.blacklist=nouveau to the kernel command
-# line, but that alone does not keep nouveau out of an initramfs that was
-# already built before the driver was installed - nouveau then still loads
-# first at boot and holds the GPU, so nvidia fails with "No such device".
-# Rebuilding the initramfs here is what actually excludes it.
-setup_nvidia_initramfs() {
-    [[ "$INSTALL_NVIDIA" == true ]] || return 0
+# Exit trap of install-nvidia.sh. Installing the driver package blacklists
+# nouveau right away, so if anything fails after that, undo it: otherwise the
+# next boot could have no display driver at all.
+on_nvidia_exit() {
+    if [ "$NVIDIA_INSTALL_STARTED" = true ] && [ "$NVIDIA_INSTALL_FINISHED" != true ]; then
+        echo ""
+        echo "Allowing nouveau again, so the next boot still has a display driver..."
+        sudo grubby --update-kernel=ALL --remove-args="$NOUVEAU_BLACKLIST" \
+            || echo "  That failed. Before rebooting, remove these kernel arguments: $NOUVEAU_BLACKLIST"
+    fi
+    on_exit
+}
+
+print_mok_instructions() {
+    [ "$MOK_ENROLL_PENDING" = true ] || return 0
 
     echo ""
-    echo "Regenerating initramfs so nouveau doesn't load ahead of nvidia..."
-    sudo dracut -f
+    echo "At the next reboot a blue 'MOK management' screen appears. It only shows once:"
+    echo "  1. Press a key, then choose 'Enroll MOK' > 'Continue' > 'Yes'"
+    echo "  2. Type the password you just picked (QWERTY layout)"
+    echo "  3. Choose 'Reboot'"
+    echo "If you miss it, the NVIDIA driver won't load. Run ./install-nvidia.sh again then."
+}
+
+# Printed at the end of install.sh.
+print_nvidia_next_step() {
+    [ -n "$(nvidia_gpu_ids)" ] || return 0
+    ! rpm -q akmod-nvidia &>/dev/null || return 0
+
+    echo ""
+    echo "This PC has an NVIDIA GPU. To install its driver, reboot first and then run:"
+    echo "  $DOTFILES_DIR/install-nvidia.sh"
 }
 
 # --- Flatpaks ---
